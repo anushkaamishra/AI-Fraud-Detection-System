@@ -1,0 +1,19 @@
+{
+  "dataset_rows": 284807,
+  "fraud_rows": 492,
+  "fraud_percentage": 0.173,
+  "test_rows": 56962,
+  "test_fraud_cases": 98,
+  "threshold": 0.5,
+  "fraud_precision": 0.96,
+  "fraud_recall": 0.7347,
+  "fraud_f1": 0.8324,
+  "roc_auc": 0.9529,
+  "pr_auc": 0.8597,
+  "confusion_matrix": {
+    "TN": 56861,
+    "FP": 3,
+    "FN": 26,
+    "TP": 72
+  }
+}

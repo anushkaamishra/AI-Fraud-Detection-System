@@ -5,4 +5,5 @@ scikit-learn
 joblib
 shap
 matplotlib
-openai
+google-genai
+# openai   # optional: only needed if you use OPENAI_API_KEY instead of Gemini

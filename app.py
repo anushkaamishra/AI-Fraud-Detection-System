@@ -4,7 +4,6 @@ import numpy as np
 import joblib
 import shap
 import matplotlib.pyplot as plt
-from openai import OpenAI
 
 
 # =========================================================
@@ -80,11 +79,101 @@ reference_df = load_reference_dataset()
 # =========================================================
 # HELPERS
 # =========================================================
-def openai_key_available() -> bool:
+def _secret(name):
     try:
-        return bool(st.secrets.get("OPENAI_API_KEY"))
+        return st.secrets.get(name)
     except Exception:
-        return False
+        return None
+
+
+def ai_provider():
+    """Returns 'gemini', 'openai' or None, depending on which key is configured."""
+    if _secret("GEMINI_API_KEY"):
+        return "gemini"
+    if _secret("OPENAI_API_KEY"):
+        return "openai"
+    return None
+
+
+def ai_available() -> bool:
+    return ai_provider() is not None
+
+
+# Gemini model names change over time. They are tried in order, and you can
+# force one by adding GEMINI_MODEL = "..." to secrets.toml.
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash"]
+
+
+def generate_text(system_prompt, turns, max_tokens=300):
+    """Send a chat to whichever LLM is configured and return the reply text.
+
+    `turns` is a list of (role, text) with role "user" or "assistant".
+    Raises an exception on failure; callers catch it and use the offline fallback.
+    """
+    provider = ai_provider()
+
+    if provider == "gemini":
+        from google import genai
+        from google.genai import types
+
+        # 20-second timeout so the page never hangs waiting for the AI service
+        client = genai.Client(
+            api_key=_secret("GEMINI_API_KEY"),
+            http_options=types.HttpOptions(timeout=20000),
+        )
+        contents = [
+            types.Content(
+                role="user" if role == "user" else "model",
+                parts=[types.Part(text=text)],
+            )
+            for role, text in turns
+        ]
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.4,
+            # generous limit: some Gemini models spend part of it on internal thinking
+            max_output_tokens=max(max_tokens, 1024),
+        )
+        candidates = [_secret("GEMINI_MODEL")] if _secret("GEMINI_MODEL") else []
+        remembered = st.session_state.get("gemini_model")
+        if remembered:
+            candidates.append(remembered)
+        candidates += GEMINI_MODELS
+
+        last_error = None
+        for model_name in dict.fromkeys(candidates):
+            try:
+                response = client.models.generate_content(
+                    model=model_name, contents=contents, config=config
+                )
+                text = (response.text or "").strip()
+                if text:
+                    st.session_state["gemini_model"] = model_name
+                    return text
+                last_error = RuntimeError(f"{model_name} returned an empty reply")
+            except Exception as e:
+                last_error = e
+                msg = str(e).lower()
+                # quota / timeout problems affect every model, so stop trying others
+                if any(k in msg for k in ("429", "quota", "timeout", "timed out", "deadline")):
+                    break
+        raise last_error
+
+    if provider == "openai":
+        from openai import OpenAI
+
+        client = OpenAI(api_key=_secret("OPENAI_API_KEY"))
+        messages = [{"role": "system", "content": system_prompt}]
+        messages += [{"role": role, "content": text} for role, text in turns]
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages,
+            temperature=0.4,
+            max_tokens=max_tokens,
+        )
+        return response.choices[0].message.content
+
+    raise RuntimeError("No AI API key configured")
 
 
 def get_shap_contributions(df_row: pd.DataFrame, top_n: int = 5):
@@ -143,29 +232,19 @@ Instructions:
 
 def get_ai_explanation(prediction_text, fraud_probability, amount, contributions):
     """Returns (explanation_text, mode) where mode is 'ai' or 'fallback'."""
-    if not openai_key_available():
+    if not ai_available():
         return fallback_explanation(prediction_text, fraud_probability, contributions), "fallback"
 
     try:
-        client = OpenAI(api_key=st.secrets["OPENAI_API_KEY"])
         prompt = build_context_prompt(prediction_text, fraud_probability, amount, contributions)
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You explain fraud-detection ML results clearly and cautiously. "
-                        "You never override the model's prediction and never invent "
-                        "real-world meaning for anonymized features."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.4,
+        text = generate_text(
+            "You explain fraud-detection ML results clearly and cautiously. "
+            "You never override the model's prediction and never invent "
+            "real-world meaning for anonymized features.",
+            [("user", prompt)],
             max_tokens=220,
         )
-        return response.choices[0].message.content, "ai"
+        return text, "ai"
     except Exception as e:
         st.session_state["last_ai_error"] = str(e)
         return fallback_explanation(prediction_text, fraud_probability, contributions), "fallback"
@@ -178,7 +257,7 @@ def fallback_explanation(prediction_text, fraud_probability, contributions):
     else:
         action = "The model did not find this transaction's pattern suspicious, though no model is ever 100% certain."
     return (
-        f"**Offline explanation** (AI explanation service unavailable).\n\n"
+        f"Offline explanation (AI explanation service unavailable).\n\n"
         f"The model flagged this transaction as **{prediction_text}** with an estimated "
         f"fraud probability of **{fraud_probability}%**. The anonymized features that "
         f"influenced this result the most were **{top_feats}**. {action}"
@@ -186,36 +265,25 @@ def fallback_explanation(prediction_text, fraud_probability, contributions):
 
 
 def ask_followup(question, context_summary, history):
-    if not openai_key_available():
+    if not ai_available():
         return (
-            "The AI Q&A service needs an OpenAI API key configured in "
-            "`st.secrets['OPENAI_API_KEY']` to answer follow-up questions."
+            "The AI Q&A service needs an API key configured in "
+            "`.streamlit/secrets.toml` (GEMINI_API_KEY or OPENAI_API_KEY) "
+            "to answer follow-up questions."
         )
     try:
-        client = OpenAI(api_key=st.secrets["OPENAI_API_KEY"])
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You answer follow-up questions about a fraud-detection model's result. "
-                    "Stay grounded in the transaction summary provided. Never invent real-world "
-                    "meaning for anonymized V1-V28 features. Keep answers short."
-                ),
-            },
-            {"role": "user", "content": f"Transaction context:\n{context_summary}"},
-        ]
+        turns = [("user", f"Transaction context:\n{context_summary}")]
         for turn in history:
-            messages.append({"role": "user", "content": turn["q"]})
-            messages.append({"role": "assistant", "content": turn["a"]})
-        messages.append({"role": "user", "content": question})
-
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=messages,
-            temperature=0.4,
+            turns.append(("user", turn["q"]))
+            turns.append(("assistant", turn["a"]))
+        turns.append(("user", question))
+        return generate_text(
+            "You answer follow-up questions about a fraud-detection model's result. "
+            "Stay grounded in the transaction summary provided. Never invent real-world "
+            "meaning for anonymized V1-V28 features. Keep answers short.",
+            turns,
             max_tokens=200,
         )
-        return response.choices[0].message.content
     except Exception as e:
         return f"Couldn't reach the AI service ({e})."
 
@@ -239,7 +307,7 @@ with st.sidebar:
         "4. Fallback template if the AI service is unavailable"
     )
     st.caption(
-        "Note: without an OpenAI key in `secrets.toml`, explanations run in "
+        "Note: without an AI API key (Gemini or OpenAI) in `secrets.toml`, explanations run in "
         "offline fallback mode automatically."
     )
 
@@ -347,7 +415,7 @@ with tab_predict:
             prediction_text, fraud_probability, amount_val, contributions
         )
         st.markdown(f'<div class="genai-card">{explanation}</div>', unsafe_allow_html=True)
-        if mode == "fallback" and openai_key_available():
+        if mode == "fallback" and ai_available():
             st.caption(f"AI service error: {st.session_state.get('last_ai_error', 'unknown')}")
 
         st.session_state["last_explanation"] = explanation
@@ -403,7 +471,7 @@ predicts whether a transaction is fraudulent.
    pushed the prediction toward "fraud" or "genuine" for *this specific*
    transaction.
 2. Those contributions — not the raw prediction alone — are passed to an
-   **LLM (gpt-4o-mini)**, which turns them into a short, plain-language
+   **an LLM (Gemini or GPT-4o-mini)**, which turns them into a short, plain-language
    explanation for a non-technical user.
 3. If the AI service is unreachable (no API key, network issue, quota),
    the app automatically falls back to a template-based explanation built
